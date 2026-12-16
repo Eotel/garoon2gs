@@ -2,18 +2,18 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"time"
+
 	"github.com/eotel/garoon2gs/internal/client"
 	"github.com/eotel/garoon2gs/internal/mapping"
 	"github.com/joho/godotenv"
 	"google.golang.org/api/option"
 	"google.golang.org/api/sheets/v4"
-	"log"
-	"os"
-	"path/filepath"
-	"time"
 )
 
 // Version information (set during build)
@@ -75,10 +75,9 @@ func main() {
 		log.Fatal("Google Sheetsクライアントの初期化に失敗しました:", err)
 	}
 
-	// 休暇メニューの読み込み
-	holidayMenus, err := loadHolidayMenus()
+	writer, err := NewScheduleWriter(sheetsService, os.Getenv("SPREADSHEET_ID"))
 	if err != nil {
-		log.Fatal("休暇メニューの読み込みに失敗しました:", err)
+		log.Fatal("スケジュール書き込みの初期化に失敗しました:", err)
 	}
 
 	// 期間の設定
@@ -101,7 +100,7 @@ func main() {
 		}
 
 		// 予定の書き込み
-		if err := SaveToSheet(sheetsService, os.Getenv("SPREADSHEET_ID"), events, holidayMenus, userMapping.HeaderName); err != nil {
+		if err := writer.SaveToSheet(events, userMapping.HeaderName); err != nil {
 			log.Printf("警告: ユーザーID %s の予定書き込みに失敗しました: %v", userMapping.UserID, err)
 			continue
 		}
@@ -134,17 +133,6 @@ func validateRequiredEnv() error {
 	return nil
 }
 
-// loadHolidayMenus は休暇メニューを環境変数から読み込みます
-func loadHolidayMenus() ([]string, error) {
-	var holidayMenus []string
-	if holidayMenusStr := os.Getenv("HOLIDAY_MENUS"); holidayMenusStr != "" {
-		if err := json.Unmarshal([]byte(holidayMenusStr), &holidayMenus); err != nil {
-			return nil, fmt.Errorf("HOLIDAY_MENUSの解析に失敗しました: %v", err)
-		}
-	}
-	return holidayMenus, nil
-}
-
 // calculateDateRange は取得対象の期間を計算します
 func calculateDateRange() (time.Time, time.Time) {
 	now := time.Now()
@@ -161,50 +149,50 @@ func calculateDateRange() (time.Time, time.Time) {
 }
 
 // SaveToSheet は予定をスプレッドシートに保存します
-func SaveToSheet(srv *sheets.Service, spreadsheetID string, events []client.Event, holidayMenus []string, userName string) error {
-	// スケジュール書き込み用のインスタンスを作成
-	writer, err := NewScheduleWriter()
-	if err != nil {
-		return fmt.Errorf("schedule writerの作成に失敗しました: %v", err)
-	}
-	writer.holidayMenus = holidayMenus
-	writer.name = userName // ユーザー名を設定
-
-	// イベントを日付でグループ化
+func (w *ScheduleWriter) SaveToSheet(events []client.Event, userName string) error {
 	eventsByDate := make(map[string]map[int][]client.Event)
-	for _, e := range events {
-		eventTime, err := time.Parse(time.RFC3339, e.Start.DateTime)
+	for _, event := range events {
+		start, err := time.Parse(time.RFC3339, event.Start.DateTime)
 		if err != nil {
-			log.Printf("イベントの日時解析に失敗しました: %v", err)
+			log.Printf("イベントの開始日時解析に失敗しました: %v", err)
 			continue
 		}
 
-		// シート名を取得
-		sheetMapper, err := NewSheetMapper()
-		if err != nil {
-			return fmt.Errorf("sheet mapperの作成に失敗しました: %v", err)
+		firstDay := calendarDate(start)
+		lastDay := firstDay
+		if event.End.DateTime != "" {
+			end, err := time.Parse(time.RFC3339, event.End.DateTime)
+			if err != nil {
+				log.Printf("イベントの終了日時解析に失敗しました: %v", err)
+				continue
+			}
+			if end.After(start) {
+				lastDay = calendarDate(end.Add(-time.Nanosecond))
+			}
 		}
 
-		targetSheet := sheetMapper.GetSheetName(eventTime)
-		if targetSheet == nil {
-			continue
+		for day := firstDay; !day.After(lastDay); day = day.AddDate(0, 0, 1) {
+			targetSheet := w.sheetMapper.GetSheetName(day)
+			if targetSheet == nil {
+				continue
+			}
+			if eventsByDate[*targetSheet] == nil {
+				eventsByDate[*targetSheet] = make(map[int][]client.Event)
+			}
+			eventsByDate[*targetSheet][day.Day()] = append(eventsByDate[*targetSheet][day.Day()], event)
 		}
-
-		if eventsByDate[*targetSheet] == nil {
-			eventsByDate[*targetSheet] = make(map[int][]client.Event)
-		}
-
-		day := eventTime.Day()
-		eventsByDate[*targetSheet][day] = append(eventsByDate[*targetSheet][day], e)
 	}
 
 	// シートごとに書き込み
 	for sheetName, dailyEvents := range eventsByDate {
-		err = writer.WriteSchedule(srv, spreadsheetID, sheetName, dailyEvents)
-		if err != nil {
-			return fmt.Errorf("シート %s の更新に失敗しました: %v", sheetName, err)
+		if err := w.writeSchedule(sheetName, userName, dailyEvents); err != nil {
+			return fmt.Errorf("シート %s の更新に失敗しました: %w", sheetName, err)
 		}
 	}
 
 	return nil
+}
+
+func calendarDate(dateTime time.Time) time.Time {
+	return time.Date(dateTime.Year(), dateTime.Month(), dateTime.Day(), 0, 0, 0, 0, time.UTC)
 }
