@@ -312,7 +312,7 @@ func (w *ScheduleWriter) writeSchedule(sheetName string, schedules []sheetSchedu
 
 	err := writeBatch(schedules)
 	apiError, ok := err.(*googleapi.Error)
-	if len(schedules) < 2 || !ok || (apiError.Code != http.StatusBadRequest && apiError.Code != http.StatusForbidden) {
+	if len(schedules) < 2 || !ok || apiError.Code != http.StatusBadRequest {
 		return err
 	}
 
@@ -320,6 +320,11 @@ func (w *ScheduleWriter) writeSchedule(sheetName string, schedules []sheetSchedu
 	for i, schedule := range schedules {
 		if err := writeBatch(schedules[i : i+1]); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", schedule.name, err))
+			var apiError *googleapi.Error
+			if remaining := len(schedules) - i - 1; remaining > 0 && errors.As(err, &apiError) && apiError.Code != http.StatusBadRequest {
+				failures = append(failures, fmt.Errorf("残り %d 件の列の更新を中断しました", remaining))
+				break
+			}
 		}
 	}
 	return errors.Join(failures...)

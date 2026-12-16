@@ -315,3 +315,35 @@ func TestScheduleSyncWritesOtherColumnsWhenOneColumnIsProtected(t *testing.T) {
 		t.Errorf("updated cells = %v, want %v", cells, want)
 	}
 }
+
+func TestScheduleSyncDoesNotRetryWritingToReadOnlySpreadsheet(t *testing.T) {
+	month := testScheduleMonth()
+	writes := 0
+	service, closeServer := setupScheduleSync(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			fmt.Fprint(w, `{"valueRanges":[{"values":[["Date","Example A","Example B"]]},{"values":[[1]]}]}`)
+		case http.MethodPost:
+			writes++
+			http.Error(w, `{"error":{"code":403,"message":"The caller does not have permission"}}`, http.StatusForbidden)
+		}
+	}, month)
+	writer, err := NewScheduleWriter(service, "test-spreadsheet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := client.Event{Start: client.EventDateTime{DateTime: month.Format(time.RFC3339)}}
+	schedules := []userSchedule{
+		{name: "Example A", events: []client.Event{event}},
+		{name: "Example B", events: []client.Event{event}},
+	}
+	err = writer.SaveToSheet(schedules, month, month.AddDate(0, 1, 0).Add(-time.Second))
+	closeServer()
+	if err == nil || !strings.Contains(err.Error(), "does not have permission") {
+		t.Errorf("sync error = %v, want permission error", err)
+	}
+	if writes != 1 {
+		t.Errorf("write requests = %d, want 1", writes)
+	}
+}
