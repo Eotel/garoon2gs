@@ -2,18 +2,18 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"time"
+
 	"github.com/eotel/garoon2gs/internal/client"
 	"github.com/eotel/garoon2gs/internal/mapping"
 	"github.com/joho/godotenv"
 	"google.golang.org/api/option"
 	"google.golang.org/api/sheets/v4"
-	"log"
-	"os"
-	"path/filepath"
-	"time"
 )
 
 // Version information (set during build)
@@ -75,17 +75,16 @@ func main() {
 		log.Fatal("Google Sheetsクライアントの初期化に失敗しました:", err)
 	}
 
-	// 休暇メニューの読み込み
-	holidayMenus, err := loadHolidayMenus()
+	writer, err := NewScheduleWriter(sheetsService, os.Getenv("SPREADSHEET_ID"))
 	if err != nil {
-		log.Fatal("休暇メニューの読み込みに失敗しました:", err)
+		log.Fatal("スケジュール書き込みの初期化に失敗しました:", err)
 	}
 
 	// 期間の設定
 	startDate, endDate := calculateDateRange()
 	log.Printf("取得期間: %s から %s まで", startDate.Format("2006-01-02"), endDate.Format("2006-01-02"))
 
-	// 各ユーザーの予定を取得して保存
+	var schedules []userSchedule
 	for _, userMapping := range userMappings {
 		log.Printf("ユーザーID %s の予定を取得します", userMapping.UserID)
 
@@ -100,13 +99,11 @@ func main() {
 			continue
 		}
 
-		// 予定の書き込み
-		if err := SaveToSheet(sheetsService, os.Getenv("SPREADSHEET_ID"), events, holidayMenus, userMapping.HeaderName); err != nil {
-			log.Printf("警告: ユーザーID %s の予定書き込みに失敗しました: %v", userMapping.UserID, err)
-			continue
-		}
-
-		log.Printf("ユーザーID %s の予定を正常に書き込みました（%d件）", userMapping.UserID, len(events))
+		schedules = append(schedules, userSchedule{name: userMapping.HeaderName, events: events})
+		log.Printf("ユーザーID %s の予定を取得しました（%d件）", userMapping.UserID, len(events))
+	}
+	if err := writer.SaveToSheet(schedules, startDate, endDate); err != nil {
+		log.Printf("警告: 一部の予定を書き込めませんでした: %v", err)
 	}
 }
 
@@ -134,17 +131,6 @@ func validateRequiredEnv() error {
 	return nil
 }
 
-// loadHolidayMenus は休暇メニューを環境変数から読み込みます
-func loadHolidayMenus() ([]string, error) {
-	var holidayMenus []string
-	if holidayMenusStr := os.Getenv("HOLIDAY_MENUS"); holidayMenusStr != "" {
-		if err := json.Unmarshal([]byte(holidayMenusStr), &holidayMenus); err != nil {
-			return nil, fmt.Errorf("HOLIDAY_MENUSの解析に失敗しました: %v", err)
-		}
-	}
-	return holidayMenus, nil
-}
-
 // calculateDateRange は取得対象の期間を計算します
 func calculateDateRange() (time.Time, time.Time) {
 	now := time.Now()
@@ -158,53 +144,4 @@ func calculateDateRange() (time.Time, time.Time) {
 	endDate := time.Date(endYear, endMonth+1, 1, 0, 0, 0, 0, time.Local).Add(-time.Second)
 
 	return startDate, endDate
-}
-
-// SaveToSheet は予定をスプレッドシートに保存します
-func SaveToSheet(srv *sheets.Service, spreadsheetID string, events []client.Event, holidayMenus []string, userName string) error {
-	// スケジュール書き込み用のインスタンスを作成
-	writer, err := NewScheduleWriter()
-	if err != nil {
-		return fmt.Errorf("schedule writerの作成に失敗しました: %v", err)
-	}
-	writer.holidayMenus = holidayMenus
-	writer.name = userName // ユーザー名を設定
-
-	// イベントを日付でグループ化
-	eventsByDate := make(map[string]map[int][]client.Event)
-	for _, e := range events {
-		eventTime, err := time.Parse(time.RFC3339, e.Start.DateTime)
-		if err != nil {
-			log.Printf("イベントの日時解析に失敗しました: %v", err)
-			continue
-		}
-
-		// シート名を取得
-		sheetMapper, err := NewSheetMapper()
-		if err != nil {
-			return fmt.Errorf("sheet mapperの作成に失敗しました: %v", err)
-		}
-
-		targetSheet := sheetMapper.GetSheetName(eventTime)
-		if targetSheet == nil {
-			continue
-		}
-
-		if eventsByDate[*targetSheet] == nil {
-			eventsByDate[*targetSheet] = make(map[int][]client.Event)
-		}
-
-		day := eventTime.Day()
-		eventsByDate[*targetSheet][day] = append(eventsByDate[*targetSheet][day], e)
-	}
-
-	// シートごとに書き込み
-	for sheetName, dailyEvents := range eventsByDate {
-		err = writer.WriteSchedule(srv, spreadsheetID, sheetName, dailyEvents)
-		if err != nil {
-			return fmt.Errorf("シート %s の更新に失敗しました: %v", sheetName, err)
-		}
-	}
-
-	return nil
 }
