@@ -84,7 +84,7 @@ func main() {
 	startDate, endDate := calculateDateRange()
 	log.Printf("取得期間: %s から %s まで", startDate.Format("2006-01-02"), endDate.Format("2006-01-02"))
 
-	// 各ユーザーの予定を取得して保存
+	var schedules []userSchedule
 	for _, userMapping := range userMappings {
 		log.Printf("ユーザーID %s の予定を取得します", userMapping.UserID)
 
@@ -99,13 +99,11 @@ func main() {
 			continue
 		}
 
-		// 予定の書き込み
-		if err := writer.SaveToSheet(events, userMapping.HeaderName); err != nil {
-			log.Printf("警告: ユーザーID %s の予定書き込みに失敗しました: %v", userMapping.UserID, err)
-			continue
-		}
-
-		log.Printf("ユーザーID %s の予定を正常に書き込みました（%d件）", userMapping.UserID, len(events))
+		schedules = append(schedules, userSchedule{name: userMapping.HeaderName, events: events})
+		log.Printf("ユーザーID %s の予定を取得しました（%d件）", userMapping.UserID, len(events))
+	}
+	if err := writer.SaveToSheet(schedules, startDate, endDate); err != nil {
+		log.Printf("警告: 一部の予定を書き込めませんでした: %v", err)
 	}
 }
 
@@ -146,53 +144,4 @@ func calculateDateRange() (time.Time, time.Time) {
 	endDate := time.Date(endYear, endMonth+1, 1, 0, 0, 0, 0, time.Local).Add(-time.Second)
 
 	return startDate, endDate
-}
-
-// SaveToSheet は予定をスプレッドシートに保存します
-func (w *ScheduleWriter) SaveToSheet(events []client.Event, userName string) error {
-	eventsByDate := make(map[string]map[int][]client.Event)
-	for _, event := range events {
-		start, err := time.Parse(time.RFC3339, event.Start.DateTime)
-		if err != nil {
-			log.Printf("イベントの開始日時解析に失敗しました: %v", err)
-			continue
-		}
-
-		firstDay := calendarDate(start)
-		lastDay := firstDay
-		if event.End.DateTime != "" {
-			end, err := time.Parse(time.RFC3339, event.End.DateTime)
-			if err != nil {
-				log.Printf("イベントの終了日時解析に失敗しました: %v", err)
-				continue
-			}
-			if end.After(start) {
-				lastDay = calendarDate(end.Add(-time.Nanosecond))
-			}
-		}
-
-		for day := firstDay; !day.After(lastDay); day = day.AddDate(0, 0, 1) {
-			targetSheet := w.sheetMapper.GetSheetName(day)
-			if targetSheet == nil {
-				continue
-			}
-			if eventsByDate[*targetSheet] == nil {
-				eventsByDate[*targetSheet] = make(map[int][]client.Event)
-			}
-			eventsByDate[*targetSheet][day.Day()] = append(eventsByDate[*targetSheet][day.Day()], event)
-		}
-	}
-
-	// シートごとに書き込み
-	for sheetName, dailyEvents := range eventsByDate {
-		if err := w.writeSchedule(sheetName, userName, dailyEvents); err != nil {
-			return fmt.Errorf("シート %s の更新に失敗しました: %w", sheetName, err)
-		}
-	}
-
-	return nil
-}
-
-func calendarDate(dateTime time.Time) time.Time {
-	return time.Date(dateTime.Year(), dateTime.Month(), dateTime.Day(), 0, 0, 0, 0, time.UTC)
 }

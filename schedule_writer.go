@@ -21,12 +21,28 @@ type ScheduleWriter struct {
 	service      *sheets.Service
 	spreadsheet  string
 	sheetMapper  *SheetMapper
-	layouts      map[string]sheetLayout
 	headerRow    int
 	dateCol      string
 	holidayMenus []string
 	outingMenus  []string
 	normalPlace  string
+}
+
+type userSchedule struct {
+	name   string
+	events []client.Event
+}
+
+type sheetSchedule struct {
+	name        string
+	eventsByDay map[int][]client.Event
+}
+
+type syncDates struct {
+	first      time.Time
+	last       time.Time
+	firstWrite time.Time
+	location   *time.Location
 }
 
 type sheetLayout struct {
@@ -79,13 +95,89 @@ func NewScheduleWriter(service *sheets.Service, spreadsheetID string) (*Schedule
 		service:      service,
 		spreadsheet:  spreadsheetID,
 		sheetMapper:  sheetMapper,
-		layouts:      make(map[string]sheetLayout),
 		headerRow:    headerRow,
 		dateCol:      dateCol,
 		holidayMenus: holidayMenus,
 		outingMenus:  outingMenus,
 		normalPlace:  normalPlace,
 	}, nil
+}
+
+// SaveToSheet は予定をスプレッドシートに保存します
+func (w *ScheduleWriter) SaveToSheet(schedules []userSchedule, startDate, endDate time.Time) error {
+	location := startDate.Location()
+	firstDay := calendarDate(startDate, location)
+	firstWrite := calendarDate(time.Now(), location)
+	if firstWrite.Before(firstDay) {
+		firstWrite = firstDay
+	}
+	dates := syncDates{
+		first: firstDay, last: calendarDate(endDate, location), firstWrite: firstWrite, location: location,
+	}
+
+	schedulesBySheet := make(map[string][]sheetSchedule)
+	for _, schedule := range schedules {
+		for sheetName, eventsByDay := range w.groupEventsBySheet(schedule.events, dates) {
+			schedulesBySheet[sheetName] = append(schedulesBySheet[sheetName], sheetSchedule{
+				name: schedule.name, eventsByDay: eventsByDay,
+			})
+		}
+	}
+
+	var failures []error
+	for sheetName, sheetSchedules := range schedulesBySheet {
+		if err := w.writeSchedule(sheetName, sheetSchedules, dates); err != nil {
+			failures = append(failures, fmt.Errorf("シート %s の更新に失敗しました: %w", sheetName, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (w *ScheduleWriter) groupEventsBySheet(events []client.Event, dates syncDates) map[string]map[int][]client.Event {
+	eventsBySheet := make(map[string]map[int][]client.Event)
+	for _, event := range events {
+		start, err := time.Parse(time.RFC3339, event.Start.DateTime)
+		if err != nil {
+			log.Printf("イベントの開始日時解析に失敗しました: %v", err)
+			continue
+		}
+
+		firstDay := calendarDate(start, dates.location)
+		lastDay := firstDay
+		if event.End.DateTime != "" {
+			end, err := time.Parse(time.RFC3339, event.End.DateTime)
+			if err != nil {
+				log.Printf("イベントの終了日時解析に失敗しました: %v", err)
+				continue
+			}
+			if end.After(start) {
+				lastDay = calendarDate(end.Add(-time.Nanosecond), dates.location)
+			}
+		}
+		if firstDay.Before(dates.first) {
+			firstDay = dates.first
+		}
+		if lastDay.After(dates.last) {
+			lastDay = dates.last
+		}
+
+		for day := firstDay; !day.After(lastDay); day = day.AddDate(0, 0, 1) {
+			sheetName := w.sheetMapper.GetSheetName(day)
+			if sheetName == nil {
+				continue
+			}
+			if eventsBySheet[*sheetName] == nil {
+				eventsBySheet[*sheetName] = make(map[int][]client.Event)
+			}
+			eventsBySheet[*sheetName][day.Day()] = append(eventsBySheet[*sheetName][day.Day()], event)
+		}
+	}
+	return eventsBySheet
+}
+
+func calendarDate(dateTime time.Time, location *time.Location) time.Time {
+	year, month, day := dateTime.In(location).Date()
+	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
 }
 
 // findNameColumn はヘッダー行から名前の列を特定します
@@ -99,9 +191,6 @@ func findNameColumn(headerValues []interface{}, name string) (string, error) {
 }
 
 func (w *ScheduleWriter) loadSheetLayout(sheetName string) (sheetLayout, error) {
-	if layout, ok := w.layouts[sheetName]; ok {
-		return layout, nil
-	}
 	headerRange := fmt.Sprintf("%s!%d:%d", sheetName, w.headerRow, w.headerRow)
 	dateRange := fmt.Sprintf("%s!%s%d:%s100", sheetName, w.dateCol, w.headerRow+1, w.dateCol)
 	request := w.service.Spreadsheets.Values.BatchGet(w.spreadsheet).Ranges(headerRange, dateRange)
@@ -136,17 +225,15 @@ func (w *ScheduleWriter) loadSheetLayout(sheetName string) (sheetLayout, error) 
 		}
 	}
 
-	layout := sheetLayout{headers: headers[0], days: days}
-	w.layouts[sheetName] = layout
-	return layout, nil
+	return sheetLayout{headers: headers[0], days: days}, nil
 }
 
 func retrySheetsRequest[T any](send func(...googleapi.CallOption) (T, error)) (T, error) {
 	const maxRetries = 6
 	for attempt := 0; ; attempt++ {
 		response, err := send()
-		var apiError *googleapi.Error
-		if attempt == maxRetries || !errors.As(err, &apiError) || apiError.Code != http.StatusTooManyRequests {
+		apiError, ok := err.(*googleapi.Error)
+		if attempt == maxRetries || !ok || apiError.Code != http.StatusTooManyRequests {
 			return response, err
 		}
 		delay := time.Second<<attempt + rand.N(time.Second)
@@ -158,8 +245,7 @@ func retrySheetsRequest[T any](send func(...googleapi.CallOption) (T, error)) (T
 // determineEventStatus はイベントの状態を判定します
 func (w *ScheduleWriter) determineEventStatus(events []client.Event) string {
 	if len(events) == 0 {
-		// 予定がない場合は通常の勤務地を返す
-		return "渋谷"
+		return w.normalPlace
 	}
 
 	// 1. 休み判定が一つでもあるかチェック
@@ -197,83 +283,52 @@ func columnIndexToName(index int) string {
 	return name
 }
 
-func (w *ScheduleWriter) writeSchedule(sheetName, userName string, monthlyEvents map[int][]client.Event) error {
-	layout, err := w.loadSheetLayout(sheetName)
-	if err != nil {
-		return err
-	}
-
-	nameCol, err := findNameColumn(layout.headers, userName)
-	if err != nil {
-		return err
-	}
-
-	// 現在の日付を取得
-	now := time.Now()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
-
+func (w *ScheduleWriter) writeSchedule(sheetName string, schedules []sheetSchedule, dates syncDates) error {
 	sheetMonth := w.sheetMapper.GetMonthFromSheetName(sheetName)
 	if sheetMonth == nil {
 		return fmt.Errorf("failed to determine month for sheet: %s", sheetName)
 	}
 
-	log.Printf("Sheet %s corresponds to month: %s", sheetName, sheetMonth.Format("2006-01"))
-
-	// 更新内容を準備
-	var updates []*sheets.ValueRange
-
-	// 各日付に対して処理
-	for i, day := range layout.days {
-		if day <= 0 {
-			continue
-		}
-
-		// このシートのこの日の日付を計算
-		cellDate := time.Date(sheetMonth.Year(), sheetMonth.Month(), day, 0, 0, 0, 0, time.Local)
-
-		// 過去の日付はスキップ
-		if cellDate.Before(today) {
-			log.Printf("Skipping past date: %s (before today: %s)", cellDate.Format("2006-01-02"), today.Format("2006-01-02"))
-			continue
-		}
-
-		// 該当行の行番号を計算
-		rowNum := w.headerRow + i + 1
-
-		// イベントの状態を判定
-		var status string
-		if events, exists := monthlyEvents[day]; exists {
-			status = w.determineEventStatus(events)
-		} else {
-			// イベントがない日は通常勤務（渋谷）
-			status = w.normalPlace
-		}
-
-		// 更新を追加
-		updateRange := fmt.Sprintf("%s!%s%d", sheetName, nameCol, rowNum)
-		updates = append(updates, &sheets.ValueRange{
-			Range:  updateRange,
-			Values: [][]interface{}{{status}},
-		})
-	}
-
-	if len(updates) > 0 {
-		log.Printf("Attempting to write %d updates to sheet %s", len(updates), sheetName)
-
-		// バッチ更新を実行（OVERWRITE指定で既存の値を上書き）
-		req := &sheets.BatchUpdateValuesRequest{
-			ValueInputOption: "RAW",
-			Data:             updates,
-		}
-		request := w.service.Spreadsheets.Values.BatchUpdate(w.spreadsheet, req)
-		_, err = retrySheetsRequest(request.Do)
+	_, err := retrySheetsRequest(func(opts ...googleapi.CallOption) (*sheets.BatchUpdateValuesResponse, error) {
+		layout, err := w.loadSheetLayout(sheetName)
 		if err != nil {
-			return fmt.Errorf("failed to update values: %w", err)
+			return nil, err
 		}
-		log.Printf("Successfully wrote updates to sheet %s", sheetName)
-	} else {
-		log.Printf("No updates to write for sheet %s (all dates are in the past)", sheetName)
-	}
 
-	return nil
+		var updates []*sheets.ValueRange
+		var failures []error
+		for _, schedule := range schedules {
+			nameCol, err := findNameColumn(layout.headers, schedule.name)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			for i, day := range layout.days {
+				if day <= 0 {
+					continue
+				}
+				cellDate := time.Date(sheetMonth.Year(), sheetMonth.Month(), day, 0, 0, 0, 0, time.UTC)
+				if cellDate.Month() != sheetMonth.Month() || cellDate.Before(dates.firstWrite) || cellDate.After(dates.last) {
+					continue
+				}
+				row := w.headerRow + i + 1
+				updates = append(updates, &sheets.ValueRange{
+					Range:  fmt.Sprintf("%s!%s%d", sheetName, nameCol, row),
+					Values: [][]interface{}{{w.determineEventStatus(schedule.eventsByDay[day])}},
+				})
+			}
+		}
+		if len(updates) == 0 {
+			return nil, errors.Join(failures...)
+		}
+
+		request := &sheets.BatchUpdateValuesRequest{ValueInputOption: "RAW", Data: updates}
+		response, err := w.service.Spreadsheets.Values.BatchUpdate(w.spreadsheet, request).Do(opts...)
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("シート %s の %d セルを更新しました", sheetName, len(updates))
+		return response, errors.Join(failures...)
+	})
+	return err
 }
