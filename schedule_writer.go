@@ -318,13 +318,19 @@ func (w *ScheduleWriter) writeSchedule(sheetName string, schedules []sheetSchedu
 
 	var failures []error
 	for i, schedule := range schedules {
-		if err := writeBatch(schedules[i : i+1]); err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", schedule.name, err))
-			var apiError *googleapi.Error
-			if remaining := len(schedules) - i - 1; remaining > 0 && errors.As(err, &apiError) && apiError.Code != http.StatusBadRequest {
-				failures = append(failures, fmt.Errorf("残り %d 件の列の更新を中断しました", remaining))
-				break
-			}
+		err := writeBatch(schedules[i : i+1])
+		if err == nil {
+			continue
+		}
+		failures = append(failures, fmt.Errorf("%s: %w", schedule.name, err))
+		var apiError *googleapi.Error
+		remaining := len(schedules) - i - 1
+		if remaining == 0 || !errors.As(err, &apiError) {
+			continue
+		}
+		switch apiError.Code {
+		case http.StatusTooManyRequests, http.StatusUnauthorized, http.StatusForbidden:
+			return errors.Join(append(failures, fmt.Errorf("残り %d 件の列の更新を中断しました", remaining))...)
 		}
 	}
 	return errors.Join(failures...)

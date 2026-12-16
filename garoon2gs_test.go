@@ -280,12 +280,16 @@ func TestScheduleSyncWritesOtherColumnsWhenOneColumnIsProtected(t *testing.T) {
 		switch r.Method {
 		case http.MethodGet:
 			reads++
-			fmt.Fprint(w, `{"valueRanges":[{"values":[["Date","Example A","Example B"]]},{"values":[[1]]}]}`)
+			fmt.Fprint(w, `{"valueRanges":[{"values":[["Date","Example A","Example B","Example C"]]},{"values":[[1]]}]}`)
 		case http.MethodPost:
 			proposed := make(map[string]string)
 			receiveUpdates(t, r, proposed)
 			if _, protected := proposed["Month1!B8"]; protected {
 				http.Error(w, `{"error":{"code":400,"message":"You are trying to edit a protected cell or object."}}`, http.StatusBadRequest)
+				return
+			}
+			if _, unavailable := proposed["Month1!C8"]; unavailable {
+				http.Error(w, `{"error":{"code":503,"message":"Service unavailable"}}`, http.StatusServiceUnavailable)
 				return
 			}
 			for cell, value := range proposed {
@@ -302,6 +306,7 @@ func TestScheduleSyncWritesOtherColumnsWhenOneColumnIsProtected(t *testing.T) {
 	schedules := []userSchedule{
 		{name: "Example A", events: []client.Event{{Start: tStart}}},
 		{name: "Example B", events: []client.Event{{Start: tStart}}},
+		{name: "Example C", events: []client.Event{{Start: tStart}}},
 	}
 	err = writer.SaveToSheet(schedules, month, month.AddDate(0, 1, 0).Add(-time.Second))
 	closeServer()
@@ -311,7 +316,7 @@ func TestScheduleSyncWritesOtherColumnsWhenOneColumnIsProtected(t *testing.T) {
 	if reads != 1 {
 		t.Errorf("read requests = %d, want 1", reads)
 	}
-	if want := map[string]string{"Month1!C8": "渋谷"}; !reflect.DeepEqual(cells, want) {
+	if want := map[string]string{"Month1!D8": "渋谷"}; !reflect.DeepEqual(cells, want) {
 		t.Errorf("updated cells = %v, want %v", cells, want)
 	}
 }
