@@ -7,7 +7,7 @@ import (
 )
 
 func TestDetermineEventStatus(t *testing.T) {
-	writer := &ScheduleWriter{holidayMenus: []string{"休暇", "週休"}, normalPlace: "渋谷"}
+	writer := &ScheduleWriter{holidayMenus: []string{"休暇", "週休"}, normalPlace: "Example Office"}
 
 	tests := []struct {
 		name          string
@@ -33,17 +33,17 @@ func TestDetermineEventStatus(t *testing.T) {
 			expectedValue: "週休",
 		},
 		{
-			name: "休暇も週休もない場合は渋谷",
+			name: "休暇も週休もない場合は設定した通常勤務地",
 			events: []client.Event{
 				{EventMenu: "イベント"},
 				{EventMenu: "ミーティング"},
 			},
-			expectedValue: "渋谷",
+			expectedValue: "Example Office",
 		},
 		{
-			name:          "イベントがない場合は渋谷",
+			name:          "イベントがない場合は設定した通常勤務地",
 			events:        []client.Event{},
-			expectedValue: "渋谷",
+			expectedValue: "Example Office",
 		},
 	}
 

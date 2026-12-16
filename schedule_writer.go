@@ -39,10 +39,9 @@ type sheetSchedule struct {
 }
 
 type syncDates struct {
-	first      time.Time
-	last       time.Time
-	firstWrite time.Time
-	location   *time.Location
+	first    time.Time
+	last     time.Time
+	location *time.Location
 }
 
 type sheetLayout struct {
@@ -106,13 +105,8 @@ func NewScheduleWriter(service *sheets.Service, spreadsheetID string) (*Schedule
 // SaveToSheet は予定をスプレッドシートに保存します
 func (w *ScheduleWriter) SaveToSheet(schedules []userSchedule, startDate, endDate time.Time) error {
 	location := startDate.Location()
-	firstDay := calendarDate(startDate, location)
-	firstWrite := calendarDate(time.Now(), location)
-	if firstWrite.Before(firstDay) {
-		firstWrite = firstDay
-	}
 	dates := syncDates{
-		first: firstDay, last: calendarDate(endDate, location), firstWrite: firstWrite, location: location,
+		first: calendarDate(startDate, location), last: calendarDate(endDate, location), location: location,
 	}
 
 	schedulesBySheet := make(map[string][]sheetSchedule)
@@ -266,8 +260,7 @@ func (w *ScheduleWriter) determineEventStatus(events []client.Event) string {
 		}
 	}
 
-	// 3. それ以外の場合は "渋谷" を返す
-	return "渋谷"
+	return w.normalPlace
 }
 
 // columnIndexToName は0-based indexをA1記法の列名に変換します
@@ -289,46 +282,73 @@ func (w *ScheduleWriter) writeSchedule(sheetName string, schedules []sheetSchedu
 		return fmt.Errorf("failed to determine month for sheet: %s", sheetName)
 	}
 
-	_, err := retrySheetsRequest(func(opts ...googleapi.CallOption) (*sheets.BatchUpdateValuesResponse, error) {
-		layout, err := w.loadSheetLayout(sheetName)
-		if err != nil {
-			return nil, err
-		}
-
-		var updates []*sheets.ValueRange
-		var failures []error
-		for _, schedule := range schedules {
-			nameCol, err := findNameColumn(layout.headers, schedule.name)
+	var layout sheetLayout
+	writeBatch := func(selected []sheetSchedule) error {
+		_, err := retrySheetsRequest(func(opts ...googleapi.CallOption) (*sheets.BatchUpdateValuesResponse, error) {
+			if layout.headers == nil {
+				refreshed, err := w.loadSheetLayout(sheetName)
+				if err != nil {
+					return nil, err
+				}
+				layout = refreshed
+			}
+			updates, columnErr := w.sheetUpdates(sheetName, *sheetMonth, dates, layout, selected)
+			if len(updates) == 0 {
+				return nil, columnErr
+			}
+			request := &sheets.BatchUpdateValuesRequest{ValueInputOption: "RAW", Data: updates}
+			response, err := w.service.Spreadsheets.Values.BatchUpdate(w.spreadsheet, request).Do(opts...)
 			if err != nil {
-				failures = append(failures, err)
+				if apiError, ok := err.(*googleapi.Error); ok && apiError.Code == http.StatusTooManyRequests {
+					layout = sheetLayout{}
+				}
+				return nil, err
+			}
+			log.Printf("シート %s の %d セルを更新しました", sheetName, len(updates))
+			return response, columnErr
+		})
+		return err
+	}
+
+	err := writeBatch(schedules)
+	apiError, ok := err.(*googleapi.Error)
+	if len(schedules) < 2 || !ok || (apiError.Code != http.StatusBadRequest && apiError.Code != http.StatusForbidden) {
+		return err
+	}
+
+	var failures []error
+	for i, schedule := range schedules {
+		if err := writeBatch(schedules[i : i+1]); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", schedule.name, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (w *ScheduleWriter) sheetUpdates(sheetName string, sheetMonth time.Time, dates syncDates, layout sheetLayout, schedules []sheetSchedule) ([]*sheets.ValueRange, error) {
+	today := calendarDate(time.Now(), dates.location)
+	var updates []*sheets.ValueRange
+	var failures []error
+	for _, schedule := range schedules {
+		nameCol, err := findNameColumn(layout.headers, schedule.name)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		for i, day := range layout.days {
+			if day <= 0 {
 				continue
 			}
-			for i, day := range layout.days {
-				if day <= 0 {
-					continue
-				}
-				cellDate := time.Date(sheetMonth.Year(), sheetMonth.Month(), day, 0, 0, 0, 0, time.UTC)
-				if cellDate.Month() != sheetMonth.Month() || cellDate.Before(dates.firstWrite) || cellDate.After(dates.last) {
-					continue
-				}
-				row := w.headerRow + i + 1
-				updates = append(updates, &sheets.ValueRange{
-					Range:  fmt.Sprintf("%s!%s%d", sheetName, nameCol, row),
-					Values: [][]interface{}{{w.determineEventStatus(schedule.eventsByDay[day])}},
-				})
+			cellDate := time.Date(sheetMonth.Year(), sheetMonth.Month(), day, 0, 0, 0, 0, time.UTC)
+			if cellDate.Month() != sheetMonth.Month() || cellDate.Before(dates.first) || cellDate.Before(today) || cellDate.After(dates.last) {
+				continue
 			}
+			row := w.headerRow + i + 1
+			updates = append(updates, &sheets.ValueRange{
+				Range:  fmt.Sprintf("%s!%s%d", sheetName, nameCol, row),
+				Values: [][]interface{}{{w.determineEventStatus(schedule.eventsByDay[day])}},
+			})
 		}
-		if len(updates) == 0 {
-			return nil, errors.Join(failures...)
-		}
-
-		request := &sheets.BatchUpdateValuesRequest{ValueInputOption: "RAW", Data: updates}
-		response, err := w.service.Spreadsheets.Values.BatchUpdate(w.spreadsheet, request).Do(opts...)
-		if err != nil {
-			return nil, err
-		}
-		log.Printf("シート %s の %d セルを更新しました", sheetName, len(updates))
-		return response, errors.Join(failures...)
-	})
-	return err
+	}
+	return updates, errors.Join(failures...)
 }

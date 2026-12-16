@@ -193,6 +193,7 @@ func TestScheduleSyncWritesEventsWithAndWithoutEnd(t *testing.T) {
 		}
 	}, month)
 	t.Setenv("HOLIDAY_MENUS", `["Example Holiday"]`)
+	t.Setenv("NORMAL_PLACE", "Example Office")
 	writer, err := NewScheduleWriter(service, "test-spreadsheet")
 	if err != nil {
 		t.Fatal(err)
@@ -217,7 +218,7 @@ func TestScheduleSyncWritesEventsWithAndWithoutEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeServer()
-	want := map[string]string{"Month1!B8": "週休", "Month1!B10": "週休", "Month1!B11": "週休", "Month1!B12": "渋谷"}
+	want := map[string]string{"Month1!B8": "週休", "Month1!B10": "週休", "Month1!B11": "週休", "Month1!B12": "Example Office"}
 	if !reflect.DeepEqual(cells, want) {
 		t.Errorf("updated cells = %v, want %v", cells, want)
 	}
@@ -266,6 +267,51 @@ func TestScheduleSyncStaysWithinFetchDatesInLocalTimezone(t *testing.T) {
 	closeServer()
 	want := map[string]string{"Month1!B9": "週休", "Month1!B10": "週休"}
 	if !reflect.DeepEqual(cells, want) {
+		t.Errorf("updated cells = %v, want %v", cells, want)
+	}
+}
+
+func TestScheduleSyncWritesOtherColumnsWhenOneColumnIsProtected(t *testing.T) {
+	month := testScheduleMonth()
+	cells := make(map[string]string)
+	reads := 0
+	service, closeServer := setupScheduleSync(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			reads++
+			fmt.Fprint(w, `{"valueRanges":[{"values":[["Date","Example A","Example B"]]},{"values":[[1]]}]}`)
+		case http.MethodPost:
+			proposed := make(map[string]string)
+			receiveUpdates(t, r, proposed)
+			if _, protected := proposed["Month1!B8"]; protected {
+				http.Error(w, `{"error":{"code":400,"message":"You are trying to edit a protected cell or object."}}`, http.StatusBadRequest)
+				return
+			}
+			for cell, value := range proposed {
+				cells[cell] = value
+			}
+			fmt.Fprint(w, "{}")
+		}
+	}, month)
+	writer, err := NewScheduleWriter(service, "test-spreadsheet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tStart := client.EventDateTime{DateTime: month.Format(time.RFC3339)}
+	schedules := []userSchedule{
+		{name: "Example A", events: []client.Event{{Start: tStart}}},
+		{name: "Example B", events: []client.Event{{Start: tStart}}},
+	}
+	err = writer.SaveToSheet(schedules, month, month.AddDate(0, 1, 0).Add(-time.Second))
+	closeServer()
+	if err == nil || !strings.Contains(err.Error(), "protected cell") {
+		t.Errorf("sync error = %v, want protected cell error", err)
+	}
+	if reads != 1 {
+		t.Errorf("read requests = %d, want 1", reads)
+	}
+	if want := map[string]string{"Month1!C8": "渋谷"}; !reflect.DeepEqual(cells, want) {
 		t.Errorf("updated cells = %v, want %v", cells, want)
 	}
 }
